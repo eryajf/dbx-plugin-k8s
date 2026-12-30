@@ -275,6 +275,106 @@ func (a *rangeAPIWithResult) QueryRange(_ context.Context, query string, r v1.Ra
 	return a.result, nil, nil
 }
 
+type conditionalRangeAPI struct {
+	queries []string
+	match   func(string) bool
+}
+
+func (a *conditionalRangeAPI) Query(context.Context, string, time.Time, ...v1.Option) (model.Value, v1.Warnings, error) {
+	return model.Vector{}, nil, nil
+}
+
+func (a *conditionalRangeAPI) QueryRange(_ context.Context, query string, r v1.Range, _ ...v1.Option) (model.Value, v1.Warnings, error) {
+	a.queries = append(a.queries, query)
+	if a.match(query) {
+		return model.Matrix{&model.SampleStream{Values: []model.SamplePair{{Timestamp: model.Time(r.Start.UnixMilli()), Value: 1}}}}, nil, nil
+	}
+	return model.Matrix{}, nil, nil
+}
+
+func TestNodeUsageHistoryMatchesPortQualifiedInstance(t *testing.T) {
+	api := &conditionalRangeAPI{match: func(query string) bool {
+		return strings.Contains(query, `instance=~"^10\\.137\\.154\\.144(:[0-9]+)?$"`)
+	}}
+	data, err := (&Client{client: api}).GetResourceUsageHistory(context.Background(), "10.137.154.144", "1h", "instance")
+	if err != nil {
+		t.Fatalf("GetResourceUsageHistory returned unexpected error: %v", err)
+	}
+	if len(data.CPU) == 0 || len(data.Memory) == 0 || len(data.NetworkIn) == 0 || len(data.NetworkOut) == 0 {
+		t.Fatalf("expected usage data for all metrics, got %#v", data)
+	}
+	if len(api.queries) == 0 || !strings.Contains(api.queries[0], `instance=~"^10\\.137\\.154\\.144(:[0-9]+)?$"`) {
+		t.Fatalf("first query does not tolerate instance ports: %#v", api.queries)
+	}
+	if strings.Contains(api.queries[0], `instance="10.137.154.144"`) {
+		t.Fatalf("query still uses an exact instance match: %q", api.queries[0])
+	}
+}
+
+func TestNodeUsageHistoryFallsBackToNodeLabel(t *testing.T) {
+	api := &conditionalRangeAPI{match: func(query string) bool {
+		return strings.Contains(query, `node="cce-node-01"`)
+	}}
+	data, err := (&Client{client: api}).GetResourceUsageHistory(context.Background(), "cce-node-01", "1h", "instance")
+	if err != nil {
+		t.Fatalf("GetResourceUsageHistory returned unexpected error: %v", err)
+	}
+	if len(data.CPU) == 0 || len(data.Memory) == 0 {
+		t.Fatalf("expected node label fallback to provide usage data, got %#v", data)
+	}
+	if len(api.queries) < 2 || !strings.Contains(api.queries[0], `instance=~"^cce-node-01(:[0-9]+)?$"`) || !strings.Contains(api.queries[1], `node="cce-node-01"`) {
+		t.Fatalf("unexpected node matcher order: %#v", api.queries)
+	}
+}
+
+type nodeUsageAPI struct {
+	queries []string
+}
+
+func (a *nodeUsageAPI) Query(_ context.Context, query string, _ time.Time, _ ...v1.Option) (model.Value, v1.Warnings, error) {
+	a.queries = append(a.queries, query)
+	if strings.Contains(query, "node_cpu_seconds_total") {
+		return model.Vector{
+			&model.Sample{Metric: model.Metric{"instance": "10.137.154.144:9100"}, Value: 1500},
+			&model.Sample{Metric: model.Metric{"instance": "10.137.154.145:9100", "node": "cce-node-02"}, Value: 2500},
+		}, nil, nil
+	}
+	if strings.Contains(query, "node_memory_MemTotal_bytes") {
+		return model.Vector{
+			&model.Sample{Metric: model.Metric{"instance": "10.137.154.144:9100"}, Value: 4096},
+			&model.Sample{Metric: model.Metric{"instance": "10.137.154.145:9100", "node": "cce-node-02"}, Value: 8192},
+		}, nil, nil
+	}
+	return model.Vector{}, nil, nil
+}
+
+func (a *nodeUsageAPI) QueryRange(context.Context, string, v1.Range, ...v1.Option) (model.Value, v1.Warnings, error) {
+	return nil, nil, errors.New("QueryRange must not be called by GetNodeUsage")
+}
+
+func TestGetNodeUsageMapsInstanceHostsAndNodeLabels(t *testing.T) {
+	api := &nodeUsageAPI{}
+	usage, err := (&Client{client: api}).GetNodeUsage(context.Background())
+	if err != nil {
+		t.Fatalf("GetNodeUsage returned unexpected error: %v", err)
+	}
+	if got := usage["10.137.154.144"]; got.CPU != 1500 || got.Memory != 4096 {
+		t.Fatalf("usage by instance host = %#v", got)
+	}
+	if got := usage["cce-node-02"]; got.CPU != 2500 || got.Memory != 8192 {
+		t.Fatalf("usage by node label = %#v", got)
+	}
+	if got := usage["10.137.154.145"]; got.CPU != 2500 || got.Memory != 8192 {
+		t.Fatalf("usage by instance host alias = %#v", got)
+	}
+	if len(api.queries) != 2 || !strings.Contains(api.queries[0], `sum by (instance, node)`) || !strings.Contains(api.queries[0], `* 1000`) {
+		t.Fatalf("unexpected node usage queries: %#v", api.queries)
+	}
+	if !strings.Contains(api.queries[1], `node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes`) {
+		t.Fatalf("unexpected node memory query: %q", api.queries[1])
+	}
+}
+
 type redirectTransport func(*http.Request) (*http.Response, error)
 
 func (f redirectTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

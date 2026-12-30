@@ -3,6 +3,7 @@ package prometheus
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -270,11 +271,62 @@ func legacyPodSeries(expression string) string {
 	)
 }
 
+func escapePromQLLabelValue(value string) string {
+	return strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(value)
+}
+
+// promQLRegexPattern escapes a literal for use inside a PromQL regex matcher.
+// PromQL double-quoted strings process backslash escapes, so the regex escapes
+// produced by regexp.QuoteMeta need their backslashes doubled.
+func promQLRegexPattern(value string) string {
+	return strings.ReplaceAll(regexp.QuoteMeta(value), `\`, `\\`)
+}
+
+// nodeScopedMatchers matches both bare host instances ("10.0.0.1") and
+// host:port instances ("10.0.0.1:9100", "10.0.0.1:10250"). Prometheus scrapes
+// node-exporter and kubelet with the port attached to the instance label.
 func nodeScopedMatchers(nodeLabel, instance string) []string {
 	if instance == "" {
 		return nil
 	}
-	return []string{fmt.Sprintf(`%s="%s"`, nodeLabel, instance)}
+	return []string{fmt.Sprintf(`%s=~"^%s(:[0-9]+)?$"`, nodeLabel, promQLRegexPattern(instance))}
+}
+
+func nodeLabelMatchers(instance string) []string {
+	if instance == "" {
+		return nil
+	}
+	return []string{fmt.Sprintf(`node="%s"`, escapePromQLLabelValue(instance))}
+}
+
+// nodeMatcherVariants lists the node selectors tried in priority order: the
+// port-tolerant instance match first (node-exporter, kubelet), then the node
+// label used by kube-state-metrics and relabelled scrape targets.
+func nodeMatcherVariants(nodeLabel, instance string) [][]string {
+	if instance == "" {
+		return [][]string{nil}
+	}
+	variants := [][]string{nodeScopedMatchers(nodeLabel, instance)}
+	if nodeLabel != "node" {
+		variants = append(variants, nodeLabelMatchers(instance))
+	}
+	return variants
+}
+
+func nodeAllocatableMatchers(resourceName, instance string) []string {
+	matchers := []string{fmt.Sprintf(`resource="%s"`, resourceName)}
+	if instance == "" {
+		return matchers
+	}
+	return append(matchers, nodeLabelMatchers(instance)...)
+}
+
+func nodeCandidates(variants [][]string, build func(nodeMatchers []string) seriesCandidate) []seriesCandidate {
+	candidates := make([]seriesCandidate, 0, len(variants))
+	for _, matchers := range variants {
+		candidates = append(candidates, build(matchers))
+	}
+	return candidates
 }
 
 func warningForCandidate(primary, candidate string) string {
@@ -371,93 +423,99 @@ func (c *Client) GetResourceUsageHistory(ctx context.Context, instance string, d
 
 	var warnings []string
 
-	nodeMatchers := nodeScopedMatchers(nodeLabel, instance)
-	cpuAllocatableMatchers := append([]string{`resource="cpu"`}, nodeMatchers...)
-	memoryAllocatableMatchers := append([]string{`resource="memory"`}, nodeMatchers...)
+	nodeVariants := nodeMatcherVariants(nodeLabel, instance)
+	cpuAllocatable := joinMatchers(nodeAllocatableMatchers("cpu", instance))
+	memoryAllocatable := joinMatchers(nodeAllocatableMatchers("memory", instance))
 
-	cpuData, _, cpuWarnings, err := c.queryRangeFirstAvailable(ctx, start, now, step,
-		seriesCandidate{
-			query:   fmt.Sprintf(`sum(rate(node_cpu_seconds_total{%s}[5m])) / sum(rate(node_cpu_seconds_total{%s}[5m])) * 100`, joinMatchers(append([]string{`mode!="idle"`}, nodeMatchers...)), joinMatchers(nodeMatchers)),
-			source:  "node",
-			warning: warningForCandidate("node", "node"),
-		},
-		seriesCandidate{
-			query:   fmt.Sprintf(`sum(rate(container_cpu_usage_seconds_total{%s}[1m])) / sum(kube_node_status_allocatable{%s}) * 100`, joinMatchers(append(workloadMatchers("", "", "", true), nodeMatchers...)), joinMatchers(cpuAllocatableMatchers)),
-			source:  "container",
-			warning: warningForCandidate("node", "container"),
-		},
-		seriesCandidate{
-			query:   fmt.Sprintf(`sum(rate(container_cpu_usage_seconds_total{%s}[1m])) / sum(kube_node_status_allocatable{%s}) * 100`, joinMatchers(append(workloadMatchers("", "", "", false), nodeMatchers...)), joinMatchers(cpuAllocatableMatchers)),
-			source:  "pod",
-			warning: warningForCandidate("node", "pod"),
-		},
-	)
+	cpuCandidates := nodeCandidates(nodeVariants, func(nodeMatchers []string) seriesCandidate {
+		return seriesCandidate{
+			query:  fmt.Sprintf(`sum(rate(node_cpu_seconds_total{%s}[5m])) / sum(rate(node_cpu_seconds_total{%s}[5m])) * 100`, joinMatchers(append([]string{`mode!="idle"`}, nodeMatchers...)), joinMatchers(nodeMatchers)),
+			source: "node",
+		}
+	})
+	for _, nodeMatchers := range nodeVariants {
+		cpuCandidates = append(cpuCandidates,
+			seriesCandidate{
+				query:   fmt.Sprintf(`sum(rate(container_cpu_usage_seconds_total{%s}[1m])) / sum(kube_node_status_allocatable{%s}) * 100`, joinMatchers(append(workloadMatchers("", "", "", true), nodeMatchers...)), cpuAllocatable),
+				source:  "container",
+				warning: warningForCandidate("node", "container"),
+			},
+			seriesCandidate{
+				query:   fmt.Sprintf(`sum(rate(container_cpu_usage_seconds_total{%s}[1m])) / sum(kube_node_status_allocatable{%s}) * 100`, joinMatchers(append(workloadMatchers("", "", "", false), nodeMatchers...)), cpuAllocatable),
+				source:  "pod",
+				warning: warningForCandidate("node", "pod"),
+			},
+		)
+	}
+	cpuData, _, cpuWarnings, err := c.queryRangeFirstAvailable(ctx, start, now, step, cpuCandidates...)
 	if err != nil {
 		return nil, fmt.Errorf("error querying CPU usage: %w", err)
 	}
 	warnings = append(warnings, cpuWarnings...)
 
-	memoryData, _, memoryWarnings, err := c.queryRangeFirstAvailable(ctx, start, now, step,
-		seriesCandidate{
-			query:   fmt.Sprintf(`(1 - sum(node_memory_MemAvailable_bytes{%s}) / sum(node_memory_MemTotal_bytes{%s})) * 100`, joinMatchers(nodeMatchers), joinMatchers(nodeMatchers)),
-			source:  "node",
-			warning: warningForCandidate("node", "node"),
-		},
-		seriesCandidate{
-			query:   fmt.Sprintf(`sum(container_memory_working_set_bytes{%s}) / sum(kube_node_status_allocatable{%s}) * 100`, joinMatchers(append(workloadMatchers("", "", "", true), nodeMatchers...)), joinMatchers(memoryAllocatableMatchers)),
-			source:  "container",
-			warning: warningForCandidate("node", "container"),
-		},
-		seriesCandidate{
-			query:   fmt.Sprintf(`sum(container_memory_working_set_bytes{%s}) / sum(kube_node_status_allocatable{%s}) * 100`, joinMatchers(append(workloadMatchers("", "", "", false), nodeMatchers...)), joinMatchers(memoryAllocatableMatchers)),
-			source:  "pod",
-			warning: warningForCandidate("node", "pod"),
-		},
-		seriesCandidate{
-			query:   fmt.Sprintf(`sum(container_memory_usage_bytes{%s}) / sum(kube_node_status_allocatable{%s}) * 100`, joinMatchers(append(workloadMatchers("", "", "", true), nodeMatchers...)), joinMatchers(memoryAllocatableMatchers)),
-			source:  "container",
-			warning: warningForCandidate("node", "container"),
-		},
-		seriesCandidate{
-			query:   fmt.Sprintf(`sum(container_memory_usage_bytes{%s}) / sum(kube_node_status_allocatable{%s}) * 100`, joinMatchers(append(workloadMatchers("", "", "", false), nodeMatchers...)), joinMatchers(memoryAllocatableMatchers)),
-			source:  "pod",
-			warning: warningForCandidate("node", "pod"),
-		},
-	)
+	memoryCandidates := nodeCandidates(nodeVariants, func(nodeMatchers []string) seriesCandidate {
+		return seriesCandidate{
+			query:  fmt.Sprintf(`(1 - sum(node_memory_MemAvailable_bytes{%s}) / sum(node_memory_MemTotal_bytes{%s})) * 100`, joinMatchers(nodeMatchers), joinMatchers(nodeMatchers)),
+			source: "node",
+		}
+	})
+	for _, nodeMatchers := range nodeVariants {
+		for _, candidate := range []struct {
+			metric        string
+			withContainer bool
+			source        string
+		}{
+			{"container_memory_working_set_bytes", true, "container"},
+			{"container_memory_working_set_bytes", false, "pod"},
+			{"container_memory_usage_bytes", true, "container"},
+			{"container_memory_usage_bytes", false, "pod"},
+		} {
+			memoryCandidates = append(memoryCandidates, seriesCandidate{
+				query:   fmt.Sprintf(`sum(%s{%s}) / sum(kube_node_status_allocatable{%s}) * 100`, candidate.metric, joinMatchers(append(workloadMatchers("", "", "", candidate.withContainer), nodeMatchers...)), memoryAllocatable),
+				source:  candidate.source,
+				warning: warningForCandidate("node", candidate.source),
+			})
+		}
+	}
+	memoryData, _, memoryWarnings, err := c.queryRangeFirstAvailable(ctx, start, now, step, memoryCandidates...)
 	if err != nil {
 		return nil, fmt.Errorf("error querying Memory usage: %w", err)
 	}
 	warnings = append(warnings, memoryWarnings...)
 
-	networkInData, _, networkInWarnings, err := c.queryRangeFirstAvailable(ctx, start, now, step,
-		seriesCandidate{
-			query:   fmt.Sprintf(`sum(rate(node_network_receive_bytes_total{%s}[1m]))`, joinMatchers(append([]string{`device!="lo"`}, nodeMatchers...))),
-			source:  "node",
-			warning: warningForCandidate("node", "node"),
-		},
-		seriesCandidate{
+	networkInCandidates := nodeCandidates(nodeVariants, func(nodeMatchers []string) seriesCandidate {
+		return seriesCandidate{
+			query:  fmt.Sprintf(`sum(rate(node_network_receive_bytes_total{%s}[1m]))`, joinMatchers(append([]string{`device!="lo"`}, nodeMatchers...))),
+			source: "node",
+		}
+	})
+	for _, nodeMatchers := range nodeVariants {
+		networkInCandidates = append(networkInCandidates, seriesCandidate{
 			query:   fmt.Sprintf(`sum(rate(container_network_receive_bytes_total{%s}[1m]))`, joinMatchers(nodeMatchers)),
 			source:  "container",
 			warning: warningForCandidate("node", "container"),
-		},
-	)
+		})
+	}
+	networkInData, _, networkInWarnings, err := c.queryRangeFirstAvailable(ctx, start, now, step, networkInCandidates...)
 	if err != nil {
 		return nil, fmt.Errorf("error querying Network incoming bytes: %w", err)
 	}
 	warnings = append(warnings, networkInWarnings...)
 
-	networkOutData, _, networkOutWarnings, err := c.queryRangeFirstAvailable(ctx, start, now, step,
-		seriesCandidate{
-			query:   fmt.Sprintf(`sum(rate(node_network_transmit_bytes_total{%s}[1m]))`, joinMatchers(append([]string{`device!="lo"`}, nodeMatchers...))),
-			source:  "node",
-			warning: warningForCandidate("node", "node"),
-		},
-		seriesCandidate{
+	networkOutCandidates := nodeCandidates(nodeVariants, func(nodeMatchers []string) seriesCandidate {
+		return seriesCandidate{
+			query:  fmt.Sprintf(`sum(rate(node_network_transmit_bytes_total{%s}[1m]))`, joinMatchers(append([]string{`device!="lo"`}, nodeMatchers...))),
+			source: "node",
+		}
+	})
+	for _, nodeMatchers := range nodeVariants {
+		networkOutCandidates = append(networkOutCandidates, seriesCandidate{
 			query:   fmt.Sprintf(`sum(rate(container_network_transmit_bytes_total{%s}[1m]))`, joinMatchers(nodeMatchers)),
 			source:  "container",
 			warning: warningForCandidate("node", "container"),
-		},
-	)
+		})
+	}
+	networkOutData, _, networkOutWarnings, err := c.queryRangeFirstAvailable(ctx, start, now, step, networkOutCandidates...)
 	if err != nil {
 		return nil, fmt.Errorf("error querying Network outgoing bytes: %w", err)
 	}
@@ -547,6 +605,74 @@ func (c *Client) Query(ctx context.Context, query string, ts time.Time, opts ...
 // QueryRange executes a range query against Prometheus
 func (c *Client) QueryRange(ctx context.Context, query string, r v1.Range, opts ...v1.Option) (model.Value, v1.Warnings, error) {
 	return c.client.QueryRange(ctx, query, r, opts...)
+}
+
+// NodeUsage is the instantaneous resource consumption of one node.
+type NodeUsage struct {
+	CPU    float64 `json:"cpu"`    // millicores
+	Memory float64 `json:"memory"` // bytes
+}
+
+// GetNodeUsage returns current CPU (millicores) and memory (bytes) usage for
+// every node scraped by node-exporter. Results are keyed by the node label when
+// present and by the instance host without its port (CCE names nodes by IP).
+func (c *Client) GetNodeUsage(ctx context.Context) (map[string]NodeUsage, error) {
+	now := time.Now()
+	usage := make(map[string]NodeUsage)
+	cpuValue, _, err := c.client.Query(ctx, `sum by (instance, node) (rate(node_cpu_seconds_total{mode!="idle"}[2m])) * 1000`, now)
+	if err != nil {
+		return nil, fmt.Errorf("error querying node CPU usage: %w", err)
+	}
+	if err := mergeNodeUsage(cpuValue, usage, func(target *NodeUsage, value float64) { target.CPU = value }); err != nil {
+		return nil, fmt.Errorf("error decoding node CPU usage: %w", err)
+	}
+	memoryValue, _, err := c.client.Query(ctx, `sum by (instance, node) (node_memory_MemTotal_bytes - node_memory_MemAvailable_bytes)`, now)
+	if err != nil {
+		return nil, fmt.Errorf("error querying node memory usage: %w", err)
+	}
+	if err := mergeNodeUsage(memoryValue, usage, func(target *NodeUsage, value float64) { target.Memory = value }); err != nil {
+		return nil, fmt.Errorf("error decoding node memory usage: %w", err)
+	}
+	return usage, nil
+}
+
+func mergeNodeUsage(value model.Value, usage map[string]NodeUsage, set func(*NodeUsage, float64)) error {
+	if value == nil {
+		return fmt.Errorf("empty Prometheus response")
+	}
+	vector, ok := value.(model.Vector)
+	if !ok {
+		return fmt.Errorf("unexpected result type: %s", value.Type())
+	}
+	for _, sample := range vector {
+		for _, key := range nodeMetricKeys(sample.Metric) {
+			current := usage[key]
+			set(&current, float64(sample.Value))
+			usage[key] = current
+		}
+	}
+	return nil
+}
+
+func nodeMetricKeys(metric model.Metric) []string {
+	keys := make([]string, 0, 2)
+	if node := strings.TrimSpace(string(metric["node"])); node != "" {
+		keys = append(keys, node)
+	}
+	if instance := strings.TrimSpace(string(metric["instance"])); instance != "" {
+		host := instanceHost(instance)
+		if host != "" && (len(keys) == 0 || keys[0] != host) {
+			keys = append(keys, host)
+		}
+	}
+	return keys
+}
+
+func instanceHost(instance string) string {
+	if host, _, err := net.SplitHostPort(instance); err == nil {
+		return host
+	}
+	return instance
 }
 
 func (c *Client) getCPUUsage(ctx context.Context, namespace, podNamePrefix string, podNames []string, container string, start, end time.Time, step time.Duration) ([]UsageDataPoint, string, []string, error) {
