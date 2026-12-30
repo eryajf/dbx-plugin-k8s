@@ -92,6 +92,9 @@ func Handle(ctx context.Context, c *kube.Client, method string, raw json.RawMess
 				list.Items[i].SetManagedFields(nil)
 			}
 		}
+		if err == nil && r.Group == "" && r.Resource == "nodes" {
+			enrichNodeMetrics(ctx, c, list)
+		}
 		return list, err
 	case "resource/get":
 		return api.Get(ctx, req.Name, metav1.GetOptions{})
